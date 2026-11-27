@@ -1,14 +1,19 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { error } from '@sveltejs/kit';
 import { ANTHROPIC_API_KEY } from '$app/env/private';
+import { BASE_PROMPT, MODES, type ModeId } from '#lib/modes.js';
 import type { RequestHandler } from './$types';
 
 // Token limits: every request resends the whole history, so these bound its cost.
 const MAX_OUTPUT_TOKENS = 4096;
 const MAX_MESSAGES = 40;
-const MAX_MESSAGE_CHARS = 8000;
+const MAX_MESSAGE_CHARS = 20000;
+// Base64 PDFs grow ~33%; this keeps the request under Vercel's 4.5MB body limit.
+const MAX_DOCUMENT_CHARS = 4_000_000;
 
 const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
+
+type Doc = { name: string; mediaType: 'application/pdf' | 'text/plain'; data: string };
 
 function isValidHistory(value: unknown): value is { role: 'user' | 'assistant'; content: string }[] {
 	return (
@@ -19,6 +24,24 @@ function isValidHistory(value: unknown): value is { role: 'user' | 'assistant'; 
 			(m) => (m?.role === 'user' || m?.role === 'assistant') && typeof m?.content === 'string' && m.content.trim()
 		)
 	);
+}
+
+function isValidDocument(value: unknown): value is Doc {
+	const d = value as Doc;
+	return (
+		typeof d?.name === 'string' &&
+		(d.mediaType === 'application/pdf' || d.mediaType === 'text/plain') &&
+		typeof d.data === 'string' &&
+		d.data.length > 0 &&
+		d.data.length <= MAX_DOCUMENT_CHARS
+	);
+}
+
+function documentBlock(doc: Doc): Anthropic.Beta.BetaContentBlockParam {
+	const title = doc.name.slice(0, 200);
+	return doc.mediaType === 'application/pdf'
+		? { type: 'document', title, source: { type: 'base64', media_type: 'application/pdf', data: doc.data } }
+		: { type: 'document', title, source: { type: 'text', media_type: 'text/plain', data: doc.data } };
 }
 
 function friendlyError(err: unknown): { status: number; message: string } {
@@ -40,12 +63,29 @@ function friendlyError(err: unknown): { status: number; message: string } {
 export const POST: RequestHandler = async ({ request }) => {
 	const body = await request.json().catch(() => null);
 	const messages = body?.messages;
+	const mode: ModeId = Object.hasOwn(MODES, body?.mode) ? body.mode : 'research';
+	const jurisdiction = typeof body?.jurisdiction === 'string' ? body.jurisdiction.trim().slice(0, 80) : '';
+	const doc = body?.document ?? null;
 
 	if (!isValidHistory(messages)) error(400, 'Invalid messages.');
 	if (messages.length > MAX_MESSAGES) error(413, 'This chat is too long. Start a new chat.');
 	if (messages.some((m) => m.content.length > MAX_MESSAGE_CHARS)) {
 		error(413, `Messages are limited to ${MAX_MESSAGE_CHARS} characters.`);
 	}
+	if (doc !== null && !isValidDocument(doc)) error(400, 'Invalid or too large document (max ~3MB).');
+
+	// The document rides on the first user turn, so it stays in the cached prefix.
+	const apiMessages: Anthropic.Beta.BetaMessageParam[] = messages.map((m, i) =>
+		i === 0 && doc ? { role: m.role, content: [documentBlock(doc), { type: 'text', text: m.content }] } : m
+	);
+
+	const system = [
+		BASE_PROMPT,
+		`Current task: ${MODES[mode].label}.\n${MODES[mode].prompt}`,
+		jurisdiction
+			? `Jurisdiction: ${jurisdiction}. Apply this jurisdiction's law and note where it differs from common practice elsewhere.`
+			: 'No jurisdiction given: say which jurisdiction your answer assumes.'
+	].join('\n\n');
 
 	const stream = client.beta.messages.stream({
 		model: 'claude-opus-5-5',
@@ -54,8 +94,8 @@ export const POST: RequestHandler = async ({ request }) => {
 		cache_control: { type: 'ephemeral' },
 		betas: ['server-side-fallback-2026-07-01'],
 		fallbacks: 'default',
-		system: 'You are a helpful assistant. Keep answers concise unless asked for detail.',
-		messages
+		system,
+		messages: apiMessages
 	});
 
 	// Wait for the API to accept the request so failures become real HTTP errors.

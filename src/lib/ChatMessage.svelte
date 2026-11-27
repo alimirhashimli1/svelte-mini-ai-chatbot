@@ -22,13 +22,14 @@
 
 	.user {
 		align-self: flex-end;
-		background: #4f46e5;
-		color: white;
+		background: var(--accent);
+		color: var(--accent-ink);
 	}
 
 	.assistant {
 		align-self: flex-start;
-		background: light-dark(#f1f1f4, #2a2a30);
+		background: light-dark(white, #1c2027);
+		border: 1px solid var(--line);
 	}
 
 	.thinking {
